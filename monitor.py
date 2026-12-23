@@ -1,10 +1,10 @@
-import hashlib
 import json
+import os
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
-WEBHOOK_URL = "https://discord.com/api/webhooks/1585403192303427737/GODrj3zV1619OyAwc1F3QVJ3jPgVJfYnUGzs45VdtADAraxeBRR7Kqi4qXGjYQWzFvli"
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 
 URLS = [
     ("ELH Re-Rentals", "https://elhrerentals.com"),
@@ -16,23 +16,36 @@ URLS = [
 STATE_FILE = Path("state.json")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HousingAlertBot/1.0)"}
 
+# Words to ignore if they show up as noisy lines
+IGNORE_WORDS = ["skip to content", "cookie", "privacy policy", "all rights reserved", "©"]
 
-def fetch_text_hash(url: str) -> tuple[str, str]:
+
+def fetch_lines(url: str) -> list[str]:
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav"]):
         tag.decompose()
-    clean_text = " ".join(soup.get_text(" ", strip=True).split())
-    digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
-    return digest, clean_text[:200]
+
+    # Grab individual lines so we can compare exact additions/removals
+    raw_lines = [line.strip() for line in soup.get_text("\n").splitlines()]
+    clean_lines = []
+    for line in raw_lines:
+        if len(line) < 4:
+            continue
+        if any(word in line.lower() for word in IGNORE_WORDS):
+            continue
+        if line not in clean_lines:
+            clean_lines.append(line)
+    return clean_lines
 
 
 def send_discord(message: str) -> None:
-    if WEBHOOK_URL == "PASTE_YOUR_WEBHOOK_URL_HERE":
-        print("[SKIP] No Discord webhook URL pasted yet.")
+    if not WEBHOOK_URL:
+        print("[SKIP] No Discord webhook URL set.")
         return
-    resp = requests.post(WEBHOOK_URL, json={"content": message}, timeout=15)
+    # Discord limits messages to 2,000 characters
+    resp = requests.post(WEBHOOK_URL, json={"content": message[:1950]}, timeout=15)
     resp.raise_for_status()
 
 
@@ -41,16 +54,29 @@ def main() -> None:
 
     for name, url in URLS:
         try:
-            digest, preview = fetch_text_hash(url)
-            prev = state.get(url)
-            if prev is None:
-                print(f"[FIRST RUN] {name}")
-            elif prev != digest:
-                print(f"[CHANGED] {name}")
-                send_discord(f"🚨 **Change detected: {name}**\n{url}\n> {preview}")
+            current_lines = fetch_lines(url)
+            prev_lines = state.get(url)
+
+            # First time running the new format (or old hash string format)
+            if not isinstance(prev_lines, list):
+                print(f"[BASELINE SAVED] {name} ({len(current_lines)} lines)")
+                state[url] = current_lines
+                continue
+
+            added = [line for line in current_lines if line not in prev_lines]
+            removed = [line for line in prev_lines if line not in current_lines]
+
+            if added:
+                print(f"[NEW CONTENT] {name}: +{len(added)} lines")
+                bullets = "\n".join(f"• {line}" for line in added[:10])
+                extra = f"\n*(...and {len(added) - 10} more new lines)*" if len(added) > 10 else ""
+                send_discord(f"🚨 **New update on {name}**\n{url}\n\n{bullets}{extra}")
+            elif removed:
+                print(f"[REMOVED ONLY] {name}: -{len(removed)} lines (skipping alert)")
             else:
                 print(f"[SAME] {name}")
-            state[url] = digest
+
+            state[url] = current_lines
         except Exception as exc:
             print(f"[ERR] {name}: {exc}")
 
