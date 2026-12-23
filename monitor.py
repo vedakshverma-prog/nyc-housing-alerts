@@ -55,7 +55,6 @@ def main() -> None:
             print(f"[ERR] {name}: {exc}")
 
     STATE_FILE.write_text(json.dumps(state, indent=2))
-    send_discord("Test alert from my NYC housing bot!")
 
 
 if __name__ == "__main__":
