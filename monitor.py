@@ -1,86 +1,118 @@
 import json
 import os
-from pathlib import Path
+from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-
+# --- CONFIG ---
 URLS = [
-    ("ELH Re-Rentals", "https://elhrerentals.com"),
-    ("SJP Re-Rentals", "https://sjpny.com/affordable-rerentals"),
-    ("HDC Re-Rentals", "https://www.nychdc.com/find-re-rentals"),
-    ("Reside NY", "https://residenewyork.com"),
+    "https://residenewyork.com",
+    "https://elhrerentals.com",
+    "https://www.sjpproperties.com",
+    "https://www.nychdc.com",
 ]
+STATE_FILE = "state.json"
+WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-STATE_FILE = Path("state.json")
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HousingAlertBot/1.0)"}
+# Words to skip so we don't alert on navigation menus or footers
+IGNORE_TEXT = {
+    "home", "about", "contact", "login", "sign in", "register",
+    "privacy policy", "terms", "faq", "menu", "skip to content"
+}
 
-# Words to ignore if they show up as noisy lines
-IGNORE_WORDS = ["skip to content", "cookie", "privacy policy", "all rights reserved", "©"]
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    return {}
 
 
-def fetch_lines(url: str) -> list[str]:
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def extract_listings(url):
+    """Returns a dict of { 'Listing Text': 'https://full-exact-url' }"""
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
-    for tag in soup(["script", "style", "noscript", "header", "footer", "nav"]):
-        tag.decompose()
 
-    # Grab individual lines so we can compare exact additions/removals
-    raw_lines = [line.strip() for line in soup.get_text("\n").splitlines()]
-    clean_lines = []
-    for line in raw_lines:
-        if len(line) < 4:
+    items = {}
+    for a in soup.find_all("a", href=True):
+        text = " ".join(a.get_text().split())
+        href = a["href"].strip()
+
+        # Skip empty, tiny, or non-page links (anchors, mailto, phone, JS)
+        if len(text) < 4 or text.lower() in IGNORE_TEXT:
             continue
-        if any(word in line.lower() for word in IGNORE_WORDS):
+        if href.startswith(("#", "mailto:", "tel:", "javascript:")):
             continue
-        if line not in clean_lines:
-            clean_lines.append(line)
-    return clean_lines
+
+        full_url = urljoin(url, href)
+        items[text] = full_url
+
+    return items
 
 
-def send_discord(message: str) -> None:
-    if not WEBHOOK_URL:
-        print("[SKIP] No Discord webhook URL set.")
-        return
-    # Discord limits messages to 2,000 characters
-    resp = requests.post(WEBHOOK_URL, json={"content": message[:1950]}, timeout=15)
+def send_discord_alert(site_url, new_items):
+    lines = []
+    for text, link in list(new_items.items())[:10]:  # Cap at 10 per alert
+        lines.append(f"• [{text}]({link})")
+
+    payload = {
+        "embeds": [
+            {
+                "title": "🚨 New NYC Listing Detected",
+                "description": "\n".join(lines),
+                "color": 0x0C2340,  # Midnight navy (Yankees vibe)
+                "footer": {"text": f"Source: {site_url}"},
+            }
+        ]
+    }
+    resp = requests.post(WEBHOOK_URL, json=payload, timeout=15)
     resp.raise_for_status()
 
 
-def main() -> None:
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+def main():
+    old_state = load_state()
+    new_state = {}
+    changed = False
 
-    for name, url in URLS:
+    for url in URLS:
         try:
-            current_lines = fetch_lines(url)
-            prev_lines = state.get(url)
+            current_items = extract_listings(url)
+            new_state[url] = list(current_items.keys())
 
-            # First time running the new format (or old hash string format)
-            if not isinstance(prev_lines, list):
-                print(f"[BASELINE SAVED] {name} ({len(current_lines)} lines)")
-                state[url] = current_lines
+            # First run for this site: save baseline silently
+            if url not in old_state:
+                print(f"[BASELINE SAVED] {url} ({len(current_items)} links)")
+                changed = True
                 continue
 
-            added = [line for line in current_lines if line not in prev_lines]
-            removed = [line for line in prev_lines if line not in current_lines]
+            old_set = set(old_state[url])
+            new_items = {
+                text: link
+                for text, link in current_items.items()
+                if text not in old_set
+            }
 
-            if added:
-                print(f"[NEW CONTENT] {name}: +{len(added)} lines")
-                bullets = "\n".join(f"• {line}" for line in added[:10])
-                extra = f"\n*(...and {len(added) - 10} more new lines)*" if len(added) > 10 else ""
-                send_discord(f"🚨 **New update on {name}**\n{url}\n\n{bullets}{extra}")
-            elif removed:
-                print(f"[REMOVED ONLY] {name}: -{len(removed)} lines (skipping alert)")
+            if new_items:
+                print(f"[NEW] {url} -> {len(new_items)} new item(s)")
+                send_discord_alert(url, new_items)
+                changed = True
             else:
-                print(f"[SAME] {name}")
+                print(f"[SAME] {url}")
 
-            state[url] = current_lines
-        except Exception as exc:
-            print(f"[ERR] {name}: {exc}")
+        except Exception as e:
+            print(f"[ERROR] {url}: {e}")
+            if url in old_state:
+                new_state[url] = old_state[url]
 
-    STATE_FILE.write_text(json.dumps(state, indent=2))
+    if changed or not os.path.exists(STATE_FILE):
+        save_state(new_state)
 
 
 if __name__ == "__main__":
